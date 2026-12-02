@@ -884,7 +884,18 @@ def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target
         public = {k: type(getattr(result, k, None)).__name__ for k in dir(result) if not k.startswith("_")}
         print(f"[diag] retrieve() returned {type(result).__name__} with attributes {public}; "
               f"size={getattr(result, 'size', None)!r}", flush=True)
-    return (getattr(result, "size", 0) or 0), [str(u) for u in (getattr(result, "urls", None) or [])]
+    # Indexed retrieval returns (URL, byte ranges) pairs in recent client
+    # versions; older versions may expose plain URL strings. Only pass the
+    # URL to the HTTP metadata checker, not the stringified pair.
+    urls = []
+    for item in getattr(result, "urls", None) or []:
+        url = item[0] if isinstance(item, (tuple, list)) and item else item
+        if isinstance(url, str) and url.startswith(("https://", "http://")):
+            urls.append(url)
+    # Result.size can be None even after a successful download. The target
+    # is already on disk here, so its size is a reliable payload-byte count.
+    size = getattr(result, "size", None)
+    return (size if size else target.stat().st_size), urls
 
 
 def _last_modified(url: str, notes: list):
@@ -1511,8 +1522,16 @@ def fetch_cloud_cover_grid(
     if bool(field.isnull().all(dim=("latitude", "longitude")).any().item()):
         raise RuntimeError("Cloud cover contains a missing member/step field")
     low, high = float(field.min(skipna=True)), float(field.max(skipna=True))
-    if not np.isfinite([low, high]).all() or low < -0.001 or high > 1.001:
+    # GRIB packing/decoding can introduce small excursions outside [0, 1].
+    # A live 0.1-degree diagnostic returned 1.0038610696792603. Allow up
+    # to one percentage point of numerical overshoot, then clip physically.
+    # Larger excursions (including wrong units) still fail validation.
+    tolerance = 0.01
+    if not np.isfinite([low, high]).all() or low < -tolerance or high > 1 + tolerance:
         raise RuntimeError(f"Unexpected tcc fraction range: {low}, {high}")
+    if low < 0 or high > 1:
+        print(f"[cloud_cover] Clipping minor tcc excursions: [{low:.6f}, {high:.6f}] to [0, 1]",
+              flush=True)
     cloud = (field.clip(0, 1) * 100.0).astype(np.float32)
     cloud.attrs = {"units": "%", "long_name": "Total cloud cover"}
     ds_out = _keep_core_coords(cloud.to_dataset(name="cloud_cover_pct"))
