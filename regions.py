@@ -1,4 +1,4 @@
-ENABLE_TAIWAN = True
+ENABLE_TAIWAN = False
 
 TAIWAN_BBOX = {
     "lat_min": 24.5,
