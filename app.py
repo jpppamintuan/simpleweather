@@ -26,6 +26,9 @@ from ecmwf_client import (
     read_threshold_result_from_store,
     read_percentile_raw_from_store,
     read_temperature_percentiles_from_store,
+    read_cloud_cover_from_store,
+    CLOUD_COVER_CATEGORIES,
+    CLOUD_COVER_EDGES,
     PH_BBOX,
 )
 import github_data_source
@@ -350,7 +353,7 @@ _STORE_DS_CACHE_TTL_SECONDS = 60
 _store_ds_cache: dict = {
     (region, kind): {"ts": 0.0, "ds": None}
     for region in ("ph", "taiwan")
-    for kind in ("precip", "temperature")
+    for kind in ("precip", "temperature", "cloud_cover")
 }
 
 def _load_store_cached(kind: str, region: str = "ph"):
@@ -358,7 +361,11 @@ def _load_store_cached(kind: str, region: str = "ph"):
     now = time.time()
     if entry["ds"] is not None and (now - entry["ts"] < _STORE_DS_CACHE_TTL_SECONDS):
         return entry["ds"]
-    loader = github_data_source.load_percentile_grid if kind == "precip" else github_data_source.load_temperature_grid
+    loader = {
+        "precip": github_data_source.load_percentile_grid,
+        "temperature": github_data_source.load_temperature_grid,
+        "cloud_cover": github_data_source.load_cloud_cover_grid,
+    }[kind]
     entry["ds"] = loader(region=region)
     entry["ts"] = now
     return entry["ds"]
@@ -415,6 +422,29 @@ def get_temperature_percentiles_with_progress(lat: float, lon: float, lead_hours
     session_cache[key] = entry
     _TEMP_GLOBAL_CACHE[key] = entry
     return result, True
+
+_CLOUD_GLOBAL_CACHE: dict = {}
+
+
+def get_cloud_cover_with_progress(lat: float, lon: float, lead_hours: int):
+    """Optional point forecast, independent of the rainfall and HI caches."""
+    key = (lat, lon, lead_hours)
+    now = time.time()
+    cache = st.session_state.setdefault("_cloud_forecast_cache", {})
+    entry = cache.get(key) or _CLOUD_GLOBAL_CACHE.get(key)
+    if entry and now - entry["ts"] < CACHE_TTL_SECONDS:
+        cache[key] = entry
+        return entry["result"], True
+    ds = _load_store_cached("cloud_cover", region_for_point(lat, lon))
+    q_lat, q_lon = resolve_query_point(lat, lon, str(ds.attrs.get("resolution", "0p25")))
+    result = read_cloud_cover_from_store(ds, q_lat, q_lon, lead_hours)
+    if not result["by_time"]:
+        raise ValueError("No complete 50-member cloud cover point forecasts")
+    entry = {"ts": time.time(), "result": result}
+    cache[key] = entry
+    _CLOUD_GLOBAL_CACHE[key] = entry
+    return result, False
+
 
 def _find_superset_entry(cache_dict: dict, lat: float, lon: float, requested_lead_days: int, now: float):
     candidates = []
@@ -1760,7 +1790,162 @@ def _chance_chip(
     )
 
 
-def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None, max_days: int = 6, *, simple_mode: bool = False, parts: bool = False) -> str:
+# Cloud cover additions are scoped to the six-day rainfall card. No rain bar,
+# observation selector, or shared layout styles are altered.
+_CLOUD_COLORS = ("#D3A246", "#C4AA72", "#9BACBB", "#788EA3", "#526A80")
+_CLOUD_ICON_PATH = "<path d='M7 18a4 4 0 1 1 .6-7.95 5.5 5.5 0 0 1 10.7 1.35A3.4 3.4 0 1 1 18.8 18Z'/>"
+_CLOUD_SUN_PATH = "<circle cx='9' cy='9' r='3.5'/><path d='M9 2v2M9 14v2M2 9h2M14 9h2M4.1 4.1l1.4 1.4M12.5 12.5l1.4 1.4M4.1 13.9l1.4-1.4M12.5 5.5l1.4-1.4'/>"
+_CLOUD_CSS = """<style>
+.rr-sky-day{display:flex;align-items:flex-start;flex-direction:column;gap:1px;margin-top:3px;min-width:0;color:var(--rain-muted,#687585);font-size:10px;line-height:1.13;white-space:normal;overflow-wrap:normal}
+.rr-sky-icon{width:19px;height:19px;display:block;flex:none}
+.rr-sky-day .rr-sky-icon{width:18px;height:18px}
+.rr-sky-section{margin-top:12px;border-top:1px solid var(--sw-line,#e0e8ee);min-width:0}
+.rr-sky-summary{display:flex;align-items:center;gap:8px;color:var(--rain-ink,#283746);font-size:var(--rain-secondary-size,11px);line-height:1.3;margin:0 0 7px}
+.rr-sky-summary .rr-sky-icon{width:25px;height:25px}
+.rr-sky-summary b{display:block;font-size:var(--rain-descriptor-size,12px);font-weight:700}
+.rr-sky-muted{color:var(--rain-muted,#687585);font-size:var(--rain-micro-size,10px);line-height:1.35}
+.rr-sky-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.rr-sky-tile{display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:2px;min-width:0;text-align:center;padding:5px 2px;background:var(--sw-surface,#fff);border:1px solid var(--sw-line,#e7ebf0);border-radius:var(--sw-tile-radius,8px);font-size:10px;line-height:1.15;color:var(--rain-muted,#687585)}
+.rr-sky-tile b{font-size:var(--rain-descriptor-size,12px);font-weight:700;color:var(--rain-ink,#283746)}
+.rr-sky-tile .rr-sky-desc{font-size:10px;line-height:1.18;white-space:normal}
+.rr-sky-tile .rr-sky-range{font-size:10px;line-height:1.18;white-space:normal}
+.rr-sky-possibilities{margin:8px 0 0;font-size:var(--rain-secondary-size,11px);color:var(--rain-muted,#687585)}
+.rr-sky-possibilities summary{cursor:pointer;font-weight:700;color:var(--rain-section,#516678)}
+.rr-sky-prob-table{width:100%;border-collapse:separate;border-spacing:2px;table-layout:fixed;margin-top:6px;font-size:10px;line-height:1.15}
+.rr-sky-prob-table th,.rr-sky-prob-table td{text-align:center;padding:4px 1px;overflow-wrap:normal;white-space:normal}
+.rr-sky-prob-table thead th{font-weight:650;vertical-align:bottom}
+.rr-sky-prob-table tbody th{text-align:left;font-weight:600;white-space:nowrap}
+.rr-sky-prob-table td{font-variant-numeric:tabular-nums;border-radius:4px;background:var(--sw-surface,#fff);color:var(--rain-ink,#283746)}
+.rr-sky-key{display:block;margin-top:5px}
+.rr-sky-swatch{display:block;width:8px;height:8px;border-radius:3px;margin:0 auto 3px}
+.rr-sky-prob-bar{display:flex;width:100%;height:5px;overflow:hidden;border-radius:99px;margin-top:3px;background:#e9edf0}
+@media(min-width:600px){.rr-sky-grid.rr-sky-grid-8{grid-template-columns:repeat(8,minmax(0,1fr))}.rr-sky-day{font-size:11px}}
+@media(max-width:355px){.rr-sky-day{font-size:9px}.rr-sky-tile .rr-sky-desc,.rr-sky-tile .rr-sky-range,.rr-sky-prob-table{font-size:9px}}
+</style>"""
+
+
+def _cloud_icon(index: int, *, night: bool = False) -> str:
+    """Neutral sky icons (not sunshine duration or rain symbols)."""
+    color = _CLOUD_COLORS[index]
+    if index == 0 and night:
+        paths = "<path d='M20 15.2A8.5 8.5 0 0 1 8.8 4a8.5 8.5 0 1 0 11.2 11.2Z'/>"
+        color = "#8594A8"
+    elif index == 0:
+        paths = "<circle cx='12' cy='12' r='4.5'/><path d='M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2'/>"
+    elif index in (1, 2):
+        light = "<path d='M13 9A5.5 5.5 0 0 1 7 3a5.5 5.5 0 1 0 6 6Z'/>" if night else _CLOUD_SUN_PATH
+        light_color = "#8594A8" if night else "#D3A246"
+        paths = f"<g stroke='{light_color}'>{light}</g><g fill='#F7FAFC'>{_CLOUD_ICON_PATH}</g>"
+    else:
+        paths = _CLOUD_ICON_PATH
+        if index == 4:
+            paths = "<path d='M4 12a4 4 0 0 1 5-6 5 5 0 0 1 9 2'/>" + paths
+    return (f"<svg class='rr-sky-icon' viewBox='0 0 24 24' fill='none' stroke='{color}' "
+            "stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+            f"{paths}</svg>")
+
+
+def _cloud_category(value: float) -> str:
+    return CLOUD_COVER_CATEGORIES[sum(value >= edge for edge in CLOUD_COVER_EDGES)]
+
+
+def _cloud_percent(value: float) -> str:
+    # Round only for display, not classification or probability calculation.
+    return f"{value:.0f}%"
+
+
+def _cloud_range_text(stats: dict, simple_mode: bool) -> str:
+    if simple_mode:
+        low, high = _cloud_category(stats["p10"]), _cloud_category(stats["p90"])
+        return low if low == high else f"{low} to {high.lower()}"
+    return f"{_cloud_percent(stats['p10'])}–{_cloud_percent(stats['p90'])}"
+
+
+def _cloud_distribution_label(stats: dict) -> str:
+    return "; ".join(f"{name}: {p}%" for name, p in zip(CLOUD_COVER_CATEGORIES, stats["probabilities"]))
+
+
+def _cloud_bar(stats: dict) -> str:
+    segments = "".join(f"<span style='width:{p}%;background:{color}'></span>"
+                       for p, color in zip(stats["probabilities"], _CLOUD_COLORS) if p)
+    return f"<span class='rr-sky-prob-bar' aria-hidden='true'>{segments}</span>"
+
+
+def _cloud_day_summary(stats: dict | None) -> str:
+    if not stats:
+        return ""
+    partial = " (partial)" if stats["samples"] < stats["expected_samples"] else ""
+    label = escape(stats["description"] + partial)
+    tooltip = escape("Daytime cloud cover: " + stats["description"] + partial + "; median "
+                     + _cloud_percent(stats["median"]) + "; P10–P90 " + _cloud_range_text(stats, False)
+                     + "; " + _cloud_distribution_label(stats), quote=True)
+    return f"<span class='rr-sky-day' title='{tooltip}'>{_cloud_icon(stats['icon'])}<span>{label}</span></span>"
+
+
+def _cloud_sky_detail(day, slot_hours, cloud_result, simple_mode, rainfall_run) -> str:
+    if not cloud_result:
+        return ""
+    daily = cloud_result["daily"].get(day)
+    slots = []
+    for hour in slot_hours:
+        when = datetime(day.year, day.month, day.day, hour, tzinfo=PH_TZ).astimezone(timezone.utc)
+        # Exact valid instant at the START of this rain period. No interpolation
+        # and no conversion of instantaneous cloud fraction into an accumulation.
+        slots.append((_hour_label(hour), cloud_result["by_time"].get(when)))
+    if not daily and not any(stats for _, stats in slots):
+        return ""
+    summary = ""
+    if daily:
+        samples = f"{daily['samples']}/{daily['expected_samples']} daytime samples"
+        if daily["samples"] < daily["expected_samples"]:
+            samples += " · partial"
+        median = "" if simple_mode else f" · Median {_cloud_percent(daily['median'])}"
+        summary = (f"<div class='rr-sky-summary'>{_cloud_icon(daily['icon'])}<div>"
+                   f"<b>{escape(daily['description'])}{median}</b>"
+                   f"<span class='rr-sky-muted'>8am–5pm sampled average · {samples}<br>"
+                   f"Likely range: {escape(_cloud_range_text(daily, simple_mode))}</span>"
+                   f"{_cloud_bar(daily)}</div></div>")
+    tiles = []
+    for hour, (label, stats) in zip(slot_hours, slots):
+        if stats is None:
+            tiles.append(f"<div class='rr-sky-tile'><span>{label}</span><b>—</b><span>Unavailable</span></div>")
+            continue
+        descriptor = escape(stats["description"])
+        main = descriptor if simple_mode else _cloud_percent(stats["median"])
+        secondary = "" if simple_mode else f"<span class='rr-sky-desc'>{descriptor}</span>"
+        tooltip = escape(f"{label}: median cloud cover {_cloud_percent(stats['median'])}; P10–P90 "
+                         + _cloud_range_text(stats, False) + "; " + _cloud_distribution_label(stats), quote=True)
+        tiles.append(f"<div class='rr-sky-tile' title='{tooltip}'><span>{label}</span>"
+                     f"{_cloud_icon(stats['icon'], night=hour < 6 or hour >= 18)}<b>{main}</b>{secondary}"
+                     f"<span class='rr-sky-range'>{escape(_cloud_range_text(stats, simple_mode))}</span>"
+                     f"{_cloud_bar(stats)}</div>")
+    headers = "".join(f"<th scope='col'><i class='rr-sky-swatch' style='background:{color}'></i>{name}</th>"
+                      for name, color in zip(CLOUD_COVER_CATEGORIES, _CLOUD_COLORS))
+    probabilities = []
+    for label, stats in ([('Daytime', daily)] if daily else []) + slots:
+        if stats is None:
+            continue
+        cells = "".join(f"<td>{p}%</td>" for p in stats["probabilities"])
+        probabilities.append(f"<tr><th scope='row'>{label}</th>{cells}</tr>")
+    table = ("<details class='rr-sky-possibilities'><summary>Sky possibilities</summary>"
+             "<span class='rr-sky-key'>Share of 50 members in each cloud-cover category.</span>"
+             f"<table class='rr-sky-prob-table'><thead><tr><th scope='col'>Time</th>{headers}</tr></thead>"
+             f"<tbody>{''.join(probabilities)}</tbody></table>"
+             "<span class='rr-sky-key'>Clear &lt;10% · Mostly clear 10–&lt;30% · Partly cloudy 30–&lt;60% · "
+             "Mostly cloudy 60–&lt;90% · Overcast ≥90% cloud cover.</span></details>")
+    run = cloud_result["run_time"].astimezone(timezone.utc)
+    different_run = rainfall_run is not None and run != rainfall_run
+    metadata = (f"Cloud cover: {run:%HZ %d %b} · {RESOLUTION_LABELS.get(cloud_result['resolution'], cloud_result['resolution'])}"
+                + (" · different cycle from rainfall" if different_run else ""))
+    return ("<section class='rr-sky-section' aria-label='Sky conditions'>"
+            "<div class='rr-section-heading'>Sky conditions<small>Instantaneous · local time</small></div>"
+            f"{summary}<div class='rr-sky-grid rr-sky-grid-{len(slots)}'>{''.join(tiles)}</div>"
+            "<div class='rr-sky-muted' style='margin-top:5px'>At the start of each rainfall period. "
+            "Ranges: P10–P90 cloud cover; colors show category probabilities.</div>"
+            f"{table}<div class='rr-sky-muted' style='margin-top:5px'>{escape(metadata)}</div></section>")
+
+
+def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None, max_days: int = 6, *, simple_mode: bool = False, parts: bool = False, cloud_result: dict | None = None) -> str:
     """Selectable six-day rainfall outlook with an accessible, detailed day panel.
 
     The overview bars retain the existing median/P90 colors and absolute scale.
@@ -1960,6 +2145,8 @@ def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None
             )
         else:
             simple_total_markup = f"<span class='rr-total-line'>{simple_total_descriptor.capitalize()}</span>"
+        sky_summary = _cloud_day_summary(cloud_result["daily"].get(day)) if cloud_result else ""
+        sky_detail = _cloud_sky_detail(day, slot_hours, cloud_result, simple_mode, pct_result.get("run_time"))
         body += (
             f"<button type='button' class='{row_cls} rr-data rr-selectable{initial_class}' "
             f"data-rr-day='{index}' data-rr-date='{day:%Y-%m-%d}' aria-expanded='{expanded}' "
@@ -1967,7 +2154,7 @@ def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None
             f"aria-label='Toggle rainfall details for {day:%A %d %B}'>"
             f"<div class='rr-day'><span class='rr-today-tag'>TODAY</span>"
             f"<strong class='rr-day-weekday'>{day:%a}</strong>"
-            f"<span class='rr-day-calendar'>{day.day} {day:%b}</span></div>"
+            f"<span class='rr-day-calendar'>{day.day} {day:%b}</span>{sky_summary}</div>"
             f"{chance_chip}<div class='rr-slots' style='{grid}'>{overview_bars}</div>"
             f"<div class='rr-tot{' rr-tot-partial' if is_partial else ''}{' rr-total-simple' if simple_mode else ''}'>"
             + (
@@ -2011,7 +2198,7 @@ def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None
             "<div class='rr-section-heading'>Daily rainfall range"
             "<small>From lower to higher estimates</small></div>"
             f"<div class='rr-quantiles'>{quantiles}</div>"
-            f"{chance_detail}"
+            f"{chance_detail}{sky_detail}"
             "<div class='rr-detail-bars'>"
             f"<div class='rr-section-heading'>{step}-hourly forecast"
             "<small>Tap a bar to see more details</small></div>"
@@ -2391,7 +2578,7 @@ def render_rain_rows_html(pct_result: dict, threshold_result: dict | None = None
 
 
 
-def render_six_day_forecast_html(period_results: dict[int, dict], threshold_result: dict | None, location_name: str) -> str:
+def render_six_day_forecast_html(period_results: dict[int, dict], threshold_result: dict | None, location_name: str, *, cloud_result: dict | None = None) -> str:
     """Render a single embedded six-day card with native HTML controls.
 
     All 3/6-hourly and Standard/Simple variants share the same outer card and
@@ -2406,7 +2593,7 @@ def render_six_day_forecast_html(period_results: dict[int, dict], threshold_resu
         for simple in (False, True):
             viewport, css, markup, script = render_rain_rows_html(
                 period_results[hours], threshold_result, max_days=6,
-                simple_mode=simple, parts=True,
+                simple_mode=simple, parts=True, cloud_result=cloud_result,
             )
             variant_id = f"{hours}-{'simple' if simple else 'standard'}"
             markup = markup.replace(
@@ -2454,6 +2641,8 @@ def render_six_day_forecast_html(period_results: dict[int, dict], threshold_resu
     @media(max-width:720px){.rr-root{border-radius:10px;padding:12px 9px}.rr-card-title{font-size:16px}.rr-card-controls{gap:8px}.rr-card-tabs button{padding:7px 12px;font-size:12px}}
     @media(max-width:355px){.rr-card-tabs button{padding:7px 9px}}
     </style>""" + "<style>" + SHARED_RAIN_TYPOGRAPHY_CSS + "\n" + SHARED_FORECAST_DESIGN_CSS + "</style>"
+    if cloud_result:
+        style += _CLOUD_CSS
     title = escape(location_name)
     controls = (
         f"<div class='rr-root rr-card' data-rain-period='{initial_hours}' data-rain-simple='false'>"
@@ -2472,6 +2661,12 @@ def render_six_day_forecast_html(period_results: dict[int, dict], threshold_resu
         "pale blue-gray shows a higher estimate. Chance cards show the likelihood "
         "of reaching their listed rainfall amounts. Tap a day for the full breakdown.</div></details>"
     )
+    if cloud_result:
+        guide = guide.replace("</div></details>",
+            " Sky labels describe the ensemble category distribution, not rainfall or sunshine. "
+            "Daytime summaries use member-wise means of available 8am, 11am, 2pm and 5pm samples; "
+            "partial days are marked. Expanded sky tiles are instantaneous at their labelled times. "
+            "Tap Sky possibilities for exact category probabilities.</div></details>")
     active_content = controls + "".join(variant_parts) + guide + "</div>"
     scripts = "".join(script for _, script in variants)
     controller = """<script>
@@ -4193,6 +4388,7 @@ _PRODUCT_LABELS = {
     "threshold": "Threshold forecast",
     "percentile": "Percentile rainfall",
     "temperature": "Temperature / heat index",
+    "cloud_cover": "Cloud cover",
 }
 
 def _fmt_ph_minutes(dt: datetime) -> str:
@@ -4204,7 +4400,7 @@ def _relative(delta_seconds: float) -> str:
     hours, minutes = int(delta_seconds // 3600), int((delta_seconds % 3600) // 60)
     return f"in {hours}h {minutes:02d}m" if hours else f"in {minutes}m"
 
-def build_status_footer_html(manifest: dict | None, now: datetime) -> str:
+def build_status_footer_html(manifest: dict | None, now: datetime, *, include_cloud_cover: bool = False) -> str:
     cell = "padding:2px 10px 2px 0;white-space:nowrap;vertical-align:top;"
     head = "".join(
         f"<th style='{cell}text-align:left;font-weight:600;'>{h}</th>"
@@ -4219,6 +4415,8 @@ def build_status_footer_html(manifest: dict | None, now: datetime) -> str:
     failing = set(manifest.get("failures", []))
     rows = ""
     for name in PRODUCTS:
+        if name == "cloud_cover" and not include_cloud_cover:
+            continue
         label = _PRODUCT_LABELS[name] + (" ⚠" if name in failing else "")
         if name not in run_times:
             rows += (f"<tr><td style='{cell}'>{label}</td>"
@@ -4257,10 +4455,11 @@ def build_status_footer_html(manifest: dict | None, now: datetime) -> str:
         f"<div style='margin-top:4px;opacity:0.8;'>{note}</div></div>"
     )
 
-def render_status_footer() -> None:
+def render_status_footer(*, include_cloud_cover: bool = False) -> None:
     st.divider()
     st.markdown(
-        build_status_footer_html(github_data_source.get_manifest(), datetime.now(timezone.utc)),
+        build_status_footer_html(github_data_source.get_manifest(), datetime.now(timezone.utc),
+                                 include_cloud_cover=include_cloud_cover),
         unsafe_allow_html=True,
     )
 
@@ -4307,6 +4506,15 @@ if forecast_clicked:
             st.exception(exc)
 
     pct_raw_new, pct_cached_new = pct_out if pct_out else (None, False)
+    # Cloud cover is supplementary; its absence must never block rainfall or HI.
+    # Only request it if there is a six-day rainfall card to display it in.
+    cloud_out = None
+    cloud_error = None
+    if pct_raw_new is not None:
+        try:
+            cloud_out = get_cloud_cover_with_progress(lat, lon, PERCENTILE_MAX_LEAD_HOURS)
+        except Exception as exc:
+            cloud_error = f"{type(exc).__name__}: {str(exc)[:200]}"
     if thr_out is not None or pct_raw_new is not None:
         st.session_state["last_rain"] = {
             "location_name": location_name,
@@ -4316,6 +4524,8 @@ if forecast_clicked:
             "thr_cached": thr_out[1] if thr_out else True,
             "pct_raw": pct_raw_new,
             "pct_cached": pct_cached_new,
+            "cloud": cloud_out[0] if cloud_out else None,
+            "cloud_error": cloud_error,
         }
     else:
         st.warning("Rainfall forecasts aren't available for this location right now.")
@@ -4336,7 +4546,7 @@ if forecast_clicked:
     st.session_state["last_forecast_cached"] = all(
         entry is not None and entry[0] is not None and entry[1]
         for entry in (thr_out, pct_out, temp_out)
-    )
+    ) and (cloud_out is None or cloud_out[1])
     st.session_state["last_forecast_location"] = location_name
 
 if st.session_state.get("last_forecast_location"):
@@ -4401,7 +4611,9 @@ with main:
                     if not any(r.get("days") for r in period_results.values()):
                         st.warning("There isn't enough rainfall data for the available timing options.")
                     else:
-                        rain_card_html = render_six_day_forecast_html(period_results, card_thr, rain_name)
+                        rain_card_html = render_six_day_forecast_html(
+                            period_results, card_thr, rain_name, cloud_result=rain.get("cloud"),
+                        )
                         _obs_region = "TW" if region_for_point(*rain_true) == "taiwan" else "PH"
                         _render_observation_component(
                             rain_card_html, "rain", rain_true[0], rain_true[1],
@@ -4485,12 +4697,32 @@ if view_mode == "Rainfall Forecast":
                 "trigger a live 0.25° fetch. The exact coordinates, model grid point, "
                 "resolution and available run information appear below."
             )
+            st.markdown(
+                "**Sky conditions.** Total cloud cover (ECMWF IFS ENS `tcc`) is the instantaneous "
+                "fraction of the model grid covered by clouds, not a chance of rain or a measure of "
+                "sunshine. The daily label uses the member-wise mean of available 8 AM, 11 AM, "
+                "2 PM and 5 PM local forecasts; incomplete samples are marked partial. Median and "
+                "P10–P90 describe the distribution of cloud cover. Categories use 10%, 30%, 60% "
+                "and 90% boundaries; category probabilities are the shares of the 50 perturbed "
+                "members. A dominant category is shown when supported by at least 40% of members "
+                "and 10 percentage points ahead of the next category; competing clear/cloudy "
+                "scenarios or variable skies are labelled separately. Six-hourly sky tiles show "
+                "the instantaneous value at the start of each rainfall period, not an average. "
+                "Sky forecasts may use a different model run or resolution from rainfall; the actual "
+                "cycle and grid are stated. No observed cloud cover is included."
+            )
             if "last_rain" in st.session_state:
                 _forecast = st.session_state["last_rain"]
                 _site = _forecast["location_name"]
                 _lat, _lon = _forecast["true"]
                 if _forecast.get("pct_raw") is not None:
                     st.caption("Rainfall amounts: " + _coords_caption(_site, _lat, _lon, _forecast["pct_raw"]))
+                if _forecast.get("cloud") is not None:
+                    _cloud = _forecast["cloud"]
+                    st.caption("Cloud cover: " + _coords_caption(_site, _lat, _lon, _cloud)
+                               + f" · **ECMWF run:** {_cloud['run_time']:%HZ %d %b %Y}")
+                elif _forecast.get("cloud_error"):
+                    st.caption("Cloud cover unavailable; rainfall remains available. " + _forecast["cloud_error"])
                 if _forecast.get("thr") is not None:
                     st.caption(
                         "Rainfall chances: " + _coords_caption(
@@ -4500,7 +4732,7 @@ if view_mode == "Rainfall Forecast":
                     )
                     if _forecast["thr"].get("fetch_mode") == "separate" and not _forecast["thr_cached"]:
                         st.caption("The threshold products were retrieved individually because the combined request wasn't available.")
-            render_status_footer()
+            render_status_footer(include_cloud_cover=True)
 else:
     with st.expander("Forecast details & sources", expanded=False):
         st.markdown(

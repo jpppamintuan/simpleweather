@@ -154,3 +154,21 @@ def load_temperature_grid(region: str = "ph") -> xr.Dataset:
     if region != "ph":
         raise ValueError(f"Unknown region {region!r}")
     return _open_remote_netcdf("ifs/temperature_latest.nc", lazy=True)
+
+
+def load_cloud_cover_grid(region: str = "ph") -> xr.Dataset:
+    """Optional stored ensemble cloud cover; never perform a live GRIB fetch.
+
+    Check publication first to avoid needless downloads on older data branches.
+    Like rainfall amounts, an older published run can still have valid times.
+    """
+    if region not in ("ph", "taiwan"):
+        raise ValueError(f"Unknown region {region!r}")
+    if region == "taiwan" and not taiwan_enabled():
+        raise ValueError("Taiwan coverage is disabled")
+    manifest = _fetch_manifest()
+    name = "taiwan_cloud_cover" if region == "taiwan" else "cloud_cover"
+    if not manifest or name not in manifest.get("run_times", {}):
+        raise FileNotFoundError(f"{region} cloud cover has not been ingested yet")
+    folder = "taiwan" if region == "taiwan" else "ifs"
+    return _open_remote_netcdf(f"{folder}/cloud_cover_latest.nc", lazy=True)

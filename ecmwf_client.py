@@ -258,7 +258,7 @@ def _aligned_end_steps(run_hour: int, end_steps: list[int], target_hour: int = 0
     return aligned
 
 
-PRODUCTS = ("threshold", "percentile", "temperature")
+PRODUCTS = ("threshold", "percentile", "temperature", "cloud_cover")
 
 # When the LAST file this app needs for each product is published at 0.25 deg,
 # as (hours, minutes) after the run's base time, keyed by run hour (UTC).
@@ -282,6 +282,7 @@ _RELEASE_OFFSET_025 = {
     "percentile": {0: (7, 40), 12: (7, 40), 6: (7, 4), 18: (7, 4)},
 }
 _RELEASE_OFFSET_025["temperature"] = _RELEASE_OFFSET_025["percentile"]  # same pf files
+_RELEASE_OFFSET_025["cloud_cover"] = _RELEASE_OFFSET_025["percentile"]  # same pf files
 
 # The 0.1 deg product appears exactly 2h after its 0.25 deg counterpart.
 # Measured on the open-data portal for the 00Z run: ef (pf) files 09:40 =
@@ -300,7 +301,7 @@ def estimated_release_time(product: str, run_time, resolution: str):
 
 # Hours between consecutive cycles of each product: the member (pf) data
 # exist for all four daily runs; the probabilities (ep) for 00Z and 12Z only.
-_CYCLE_HOURS = {"threshold": 12, "percentile": 6, "temperature": 6}
+_CYCLE_HOURS = {"threshold": 12, "percentile": 6, "temperature": 6, "cloud_cover": 6}
 
 
 def estimated_next_update(product: str, run_time, resolution: str):
@@ -1456,3 +1457,136 @@ def read_temperature_percentiles_from_store(
         "percentiles": percentiles,
         "resolution": str(ds.attrs.get("resolution", DEFAULT_RESOLUTION)),
     }
+
+
+# Total cloud cover is instantaneous (fraction of the model grid box covered
+# by cloud). Keep the members so daily statistics are computed member-first.
+CLOUD_COVER_CATEGORIES = ("Clear", "Mostly clear", "Partly cloudy", "Mostly cloudy", "Overcast")
+CLOUD_COVER_EDGES = (10, 30, 60, 90)
+CLOUD_DAYTIME_HOURS = (8, 11, 14, 17)  # fixed local daylight samples, not a sunrise/sunset calculation
+
+
+def check_latest_cloud_cover_run(resol: str = DEFAULT_RESOLUTION):
+    """Metadata-only availability check for ensemble total cloud cover."""
+    return _make_client(resol).latest(
+        stream="enfo", type="pf", param="tcc", **_request_extras(resol),
+    )
+
+
+def fetch_cloud_cover_grid(
+    bbox: dict, run_dt, resol: str = DEFAULT_RESOLUTION,
+    max_lead_hours: int = PERCENTILE_MAX_LEAD_HOURS,
+    progress_callback: ProgressFn = None,
+) -> xr.Dataset:
+    """Retrieve the pinned IFS ENS tcc grid, cropped in the existing PF batches.
+
+    Store percent (0--100), not a probability or accumulated quantity.
+    Diagnostic mode deliberately permits the requested prefix of batches only.
+    """
+    steps = list(range(0, min(max_lead_hours, PERCENTILE_MAX_LEAD_HOURS) + 1, PERCENTILE_BIN_HOURS))
+    numbers = list(range(1, 51))
+    chunk_size = PF_STEPS_PER_CHUNK.get(resol, 2)
+    _notify(progress_callback, 0.05, "Connecting to ECMWF Open Data...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds = _retrieve_cropped(
+            resol=resol, run_dt=run_dt,
+            request=dict(stream="enfo", type="pf", param="tcc", number=numbers),
+            steps=steps, bbox=bbox, tmpdir=tmpdir,
+            progress_callback=progress_callback, progress_span=(0.05, 0.9),
+            label="cloud_cover", steps_per_chunk=chunk_size,
+        )
+    run_time = _verify_run_time(ds, run_dt)
+    field = ds[_find_var(ds, ["tcc", "total_cloud_cover"])]
+    if set(field.dims) != {"number", "step", "latitude", "longitude"}:
+        raise RuntimeError(f"Unexpected cloud cover dimensions: {field.dims}")
+    actual_members = sorted(int(v) for v in ds.number.values)
+    expected_steps = steps[:DEBUG_MAX_BATCHES * chunk_size] if DEBUG_MAX_BATCHES else steps
+    actual_steps = sorted(int(v) for v in (pd.to_timedelta(ds.step.values) / pd.Timedelta(hours=1)))
+    if actual_members != numbers or actual_steps != expected_steps:
+        raise RuntimeError("Incomplete cloud cover ensemble or forecast steps; retaining previous data")
+    if not field.sizes["latitude"] or not field.sizes["longitude"]:
+        raise RuntimeError("Empty cloud cover regional grid")
+    # Reject missing entire member/time fields and invalid units. Individual
+    # missing grid points remain missing and are never converted into clear skies.
+    if bool(field.isnull().all(dim=("latitude", "longitude")).any().item()):
+        raise RuntimeError("Cloud cover contains a missing member/step field")
+    low, high = float(field.min(skipna=True)), float(field.max(skipna=True))
+    if not np.isfinite([low, high]).all() or low < -0.001 or high > 1.001:
+        raise RuntimeError(f"Unexpected tcc fraction range: {low}, {high}")
+    cloud = (field.clip(0, 1) * 100.0).astype(np.float32)
+    cloud.attrs = {"units": "%", "long_name": "Total cloud cover"}
+    ds_out = _keep_core_coords(cloud.to_dataset(name="cloud_cover_pct"))
+    if ds.attrs.get("published_at"):
+        ds_out.attrs["published_at"] = ds.attrs["published_at"]
+    ds_out.attrs.update(run_time=run_time.isoformat(), resolution=resol)
+    _notify(progress_callback, 1.0, "Done")
+    return ds_out
+
+
+def cloud_cover_statistics(values) -> dict | None:
+    """P10/P50/P90 and disjoint category probabilities for all 50 members.
+
+    An incomplete member vector is unavailable rather than a biased sample.
+    The modal category and median are separate, particularly for bimodal skies.
+    """
+    vals = np.asarray(values, dtype=float)
+    if vals.shape != (50,) or not np.isfinite(vals).all() or np.any((vals < 0) | (vals > 100)):
+        return None
+    p10, median, p90 = np.percentile(vals, [10, 50, 90])
+    categories = np.digitize(vals, CLOUD_COVER_EDGES, right=False)
+    probs = (np.bincount(categories, minlength=5) * 2).tolist()
+    order = sorted(range(5), key=lambda i: (-probs[i], i))
+    a, b = order[:2]
+    if probs[a] >= 40 and probs[a] - probs[b] >= 10:
+        label = CLOUD_COVER_CATEGORIES[a]
+        icon = a
+    elif probs[a] >= 30 and probs[b] >= 30 and probs[a] + probs[b] >= 70 and abs(a-b) >= 2:
+        lower, upper = sorted((a, b))
+        label = f"{CLOUD_COVER_CATEGORIES[lower]} or {CLOUD_COVER_CATEGORIES[upper].lower()}"
+        icon = 2
+    else:
+        label = "Variable skies"
+        icon = 2
+    return {"p10": float(p10), "median": float(median), "p90": float(p90),
+            "probabilities": probs, "description": label, "icon": icon}
+
+
+def read_cloud_cover_from_store(ds: xr.Dataset, lat: float, lon: float,
+                                max_lead_hours: int = PERCENTILE_MAX_LEAD_HOURS) -> dict:
+    """Read a single point, keyed by valid UTC instant and local calendar date.
+
+    Daily cover is the mean of each member's available 8/11/14/17 local
+    samples, then the ensemble distribution. Partial days are explicitly marked.
+    No interpolation, averaging of percentiles, or cross-run member mixing.
+    """
+    run_time = pd.Timestamp(ds.time.values).to_pydatetime().replace(tzinfo=UTC)
+    lon_query = lon % 360 if float(ds.longitude.max()) > 180 else lon
+    point = ds[["cloud_cover_pct"]].sel(latitude=lat, longitude=lon_query, method="nearest").load()
+    field = point["cloud_cover_pct"].transpose("step", "number")
+    if sorted(int(v) for v in point.number.values) != list(range(1, 51)):
+        raise ValueError("Cloud cover store does not contain all 50 perturbed members")
+    step_hours = (pd.to_timedelta(point.step.values) / pd.Timedelta(hours=1)).astype(int)
+    by_time, daily_samples = {}, {}
+    for idx in np.argsort(step_hours):
+        h = int(step_hours[idx])
+        if not 0 <= h <= max_lead_hours:
+            continue
+        when = run_time + timedelta(hours=h)
+        vals = field.isel(step=int(idx)).values
+        stats = cloud_cover_statistics(vals)
+        if stats is None:
+            continue
+        by_time[when] = stats
+        local = when.astimezone(PH_TZ)
+        if local.hour in CLOUD_DAYTIME_HOURS:
+            daily_samples.setdefault(local.date(), {})[local.hour] = vals
+    daily = {}
+    for day, samples in daily_samples.items():
+        stats = cloud_cover_statistics(np.mean(list(samples.values()), axis=0))
+        if stats is not None:
+            daily[day] = dict(stats, samples=len(samples), expected_samples=len(CLOUD_DAYTIME_HOURS))
+    grid_lon = float(point.longitude.values)
+    return {"run_time": run_time, "grid_lat": float(point.latitude.values),
+            "grid_lon": grid_lon if grid_lon <= 180 else grid_lon - 360,
+            "resolution": str(ds.attrs.get("resolution", DEFAULT_RESOLUTION)),
+            "by_time": by_time, "daily": daily}

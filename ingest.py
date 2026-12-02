@@ -26,6 +26,8 @@ from ecmwf_client import (
     THRESHOLD_LEAD_DAYS,
     RESOLUTION_RANK,
     check_latest_pf_run,
+    check_latest_cloud_cover_run,
+    fetch_cloud_cover_grid,
     check_latest_threshold_run,
     fetch_precip_grid,
     fetch_temperature_grid,
@@ -44,7 +46,7 @@ def _progress(tag: str):
     return lambda frac, msg: print(f"[{tag}] {frac:.0%} {msg}", flush=True)
 
 
-# These are the same three products and packing settings as the PH-only app.
+# Existing products retain their packing; cloud cover is an independent fourth dataset.
 # They temporarily include Taiwan in the fetch, if ENABLE_TAIWAN is on.
 DATASETS = {
     "threshold": {
@@ -80,6 +82,18 @@ DATASETS = {
         ),
         "packing": {"temperature_c": 0.1, "heat_index_c": 0.1},
     },
+    # Keep cloud cover last so existing forecast products are processed first.
+    "cloud_cover": {
+        "path": OUTPUT_DIR / "ifs" / "cloud_cover_latest.nc",
+        "try_0p1": True,
+        "check": check_latest_cloud_cover_run,
+        "fetch": lambda run_dt, resol: fetch_cloud_cover_grid(
+            combined_fetch_bbox(), run_dt, resol,
+            max_lead_hours=PERCENTILE_MAX_LEAD_HOURS,
+            progress_callback=_progress("cloud_cover")
+        ),
+        "packing": {"cloud_cover_pct": 1.0},
+    },
 }
 
 
@@ -91,7 +105,13 @@ def _write_netcdf_locally(ds: xr.Dataset, path: Path, packing: dict | None = Non
     for var in ds.data_vars:
         enc = {"zlib": True, "complevel": 4, "shuffle": True}
         scale = packing.get(var)
-        if scale is not None:
+        if var == "cloud_cover_pct" and scale == 1.0:
+            # 0--100 are valid; 255 is reserved for missing data. Explicit
+            # rounding preserves one percentage point of precision. Other
+            # datasets continue to use their original signed int16 encoding.
+            ds[var] = ds[var].clip(0, 100).round()
+            enc.update({"dtype": "uint8", "scale_factor": np.float32(1.0), "_FillValue": np.uint8(255)})
+        elif scale is not None:
             limit = 32766 * scale
             ds[var] = ds[var].clip(-limit, limit)
             enc.update({"dtype": "int16", "scale_factor": np.float32(scale), "_FillValue": -32768})
