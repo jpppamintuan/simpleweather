@@ -9,7 +9,7 @@ on:
     # schedule, being late by 15 minutes here just means the NEXT check
     # (15 min later) catches up, not a wait until the next 6-hour slot.
     #
-    # The raw-member datasets (percentile, temperature) exist for all four
+    # The raw-member datasets (percentile, temperature, cloud_cover) exist for all four
     # daily runs (00/06/12/18Z); the threshold probability product exists for
     # 00Z and 12Z only, so that dataset updates twice a day.
     #
@@ -38,11 +38,11 @@ on:
         type: boolean
         default: false
       diagnose_dataset:
-        description: "Diagnose mode: dataset(s) to test, e.g. percentile (comma-separated; threshold / percentile / temperature). Fetches and decodes only the first batch(es), publishes NOTHING. Leave empty for a normal run."
+        description: "Diagnose mode: dataset(s) to test, e.g. percentile (comma-separated; threshold / percentile / temperature / cloud_cover). Fetches and decodes only the first batch(es), publishes NOTHING. Leave empty for a normal run."
         type: string
         default: ""
       diagnose_batches:
-        description: "Diagnose mode: number of batches to fetch (each is ~6 steps x 50 members)"
+        description: "Diagnose mode: number of batches to fetch (member batches: 2 steps at 0.1 degree, 6 at 0.25 degree)"
         type: string
         default: "1"
 
@@ -151,7 +151,7 @@ jobs:
       # retention decision). No secrets needed beyond the token GitHub
       # Actions already provides automatically.
       - name: Publish to data branch
-        if: always()  # publish whatever succeeded even if one of the two fetches failed (see ingest.py)
+        if: ${{ always() && (github.event.inputs.diagnose_dataset || '') == '' }}  # never publish diagnostic runs; normal runs publish successful datasets
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
