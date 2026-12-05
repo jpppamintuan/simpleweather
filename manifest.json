@@ -1,0 +1,30 @@
+{
+  "generated_at": "2026-12-05T16:01:21.517830+00:00",
+  "run_times": {
+    "percentile": "2026-12-05T06:00:00+00:00",
+    "threshold": "2026-12-05T00:00:00+00:00",
+    "temperature": "2026-12-05T06:00:00+00:00",
+    "taiwan_threshold": "2026-12-01T12:00:00+00:00",
+    "taiwan_percentile": "2026-12-01T18:00:00+00:00",
+    "taiwan_temperature": "2026-12-01T18:00:00+00:00",
+    "cloud_cover": "2026-12-05T06:00:00+00:00"
+  },
+  "resolutions": {
+    "threshold": "0p1",
+    "percentile": "0p1",
+    "temperature": "0p1",
+    "taiwan_threshold": "0p1",
+    "taiwan_percentile": "0p1",
+    "taiwan_temperature": "0p1",
+    "cloud_cover": "0p1"
+  },
+  "published_at": {
+    "threshold": "2026-12-05T10:01:00+00:00",
+    "percentile": "2026-12-05T15:04:00+00:00",
+    "temperature": "2026-12-05T15:04:00+00:00",
+    "cloud_cover": "2026-12-05T15:04:00+00:00"
+  },
+  "failures": [],
+  "upgrade_failures": [],
+  "taiwan_failures": []
+}
