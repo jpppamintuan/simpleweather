@@ -1,0 +1,81 @@
+name: Benchmark ECMWF download sources
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeccodes-tools
+          python -m pip install 'ecmwf-opendata>=0.3.35'
+          python -m pip show ecmwf-opendata
+
+      - name: Benchmark all four sources
+        env:
+          PYTHONUNBUFFERED: "1"
+        shell: bash
+        run: |
+          export RUN_DATE=$(date -u -d yesterday +%Y%m%d)
+          echo "Testing ${RUN_DATE} 00Z"
+          cat > benchmark.py <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+          from ecmwf.opendata import Client
+
+          source = sys.argv[1]
+          with tempfile.TemporaryDirectory() as directory:
+              target = Path(directory) / "sample.grib2"
+              start = time.perf_counter()
+              client = Client(source=source, model="ifs", resol="0p1")
+              client.retrieve(
+                  date=os.environ["RUN_DATE"], time=0,
+                  stream="enfo", type="pf", levtype="sfc",
+                  param=["2t", "2d"], step=[3, 6],
+                  number=list(range(1, 51)), target=str(target),
+              )
+              seconds = time.perf_counter() - start
+              mb = target.stat().st_size / 1_000_000
+              count = int(subprocess.check_output(
+                  ["grib_count", str(target)], text=True).strip())
+              if count != 200:
+                  raise RuntimeError(f"Expected 200 GRIB messages, got {count}")
+              row = f"| {source} | OK | {mb:.1f} | {seconds:.1f} | {mb / seconds:.2f} | {count} |"
+              print(row)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(row + "\n")
+          PY
+
+          {
+            echo "## ECMWF benchmark: ${RUN_DATE} 00Z"
+            echo "| Source | Status | MB | Seconds | MB/s | Messages |"
+            echo "|---|---|---:|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          success=0
+          for source in ecmwf aws azure google; do
+            echo "=== Testing $source ==="
+            if timeout 15m python benchmark.py "$source"; then
+              success=$((success + 1))
+            else
+              code=$?
+              echo "Source $source failed (exit $code)"
+              echo "| $source | Failed ($code) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          test "$success" -gt 0
