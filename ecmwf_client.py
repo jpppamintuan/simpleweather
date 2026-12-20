@@ -875,27 +875,72 @@ _RESULT_LOGGED = False
 
 
 def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target: Path):
-    """One batch download; returns (bytes transferred, source URLs). Builds
-    its own Client so nothing is shared between threads."""
-    result = _make_client(resol).retrieve(step=chunk, target=str(target), **request, **extras)
-    global _RESULT_LOGGED
-    if not _RESULT_LOGGED:  # once: what does this client version actually expose?
-        _RESULT_LOGGED = True
-        public = {k: type(getattr(result, k, None)).__name__ for k in dir(result) if not k.startswith("_")}
-        print(f"[diag] retrieve() returned {type(result).__name__} with attributes {public}; "
-              f"size={getattr(result, 'size', None)!r}", flush=True)
-    # Indexed retrieval returns (URL, byte ranges) pairs in recent client
-    # versions; older versions may expose plain URL strings. Only pass the
-    # URL to the HTTP metadata checker, not the stringified pair.
-    urls = []
-    for item in getattr(result, "urls", None) or []:
-        url = item[0] if isinstance(item, (tuple, list)) and item else item
-        if isinstance(url, str) and url.startswith(("https://", "http://")):
-            urls.append(url)
-    # Result.size can be None even after a successful download. The target
-    # is already on disk here, so its size is a reliable payload-byte count.
-    size = getattr(result, "size", None)
-    return (size if size else target.stat().st_size), urls
+    """Retrieve one pinned batch, preferring the configured mirror.
+
+    Keep official ECMWF URLs for publication-time metadata. Each attempt
+    uses a fresh client and file; no partial file is reused across sources.
+    """
+    preferred = os.environ.get("ECMWF_DOWNLOAD_SOURCE", "ecmwf").strip().lower()
+    if preferred not in {"google", "ecmwf"}:
+        raise ValueError(f"Unsupported ECMWF_DOWNLOAD_SOURCE: {preferred!r}")
+    if "date" not in extras or "time" not in extras:
+        raise ValueError("Grid downloads must be pinned to a date and cycle")
+
+    sources = ["google", "ecmwf"] if preferred == "google" else ["ecmwf"]
+    primary_base = "https://data.ecmwf.int/forecasts/"
+    mirror_base = "https://storage.googleapis.com/ecmwf-open-data/"
+    tag = (f"{target.stem} {resol} {extras['date']} "
+           f"{extras['time']:02d}Z steps={chunk}")
+
+    for source in sources:
+        started = time.perf_counter()
+        target.unlink(missing_ok=True)
+        client = None
+        try:
+            client = Client(source=source, resol=resol,
+                            maximum_retries=2, retry_after=5)
+            result = client.retrieve(step=chunk, target=str(target), **request, **extras)
+            size = target.stat().st_size
+            if size <= 0:
+                raise RuntimeError("Empty GRIB download")
+        except Exception as exc:
+            target.unlink(missing_ok=True)
+            elapsed = time.perf_counter() - started
+            print(f"[download] {tag} source={source} FAILED after {elapsed:.1f}s: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+            if source == sources[-1]:
+                raise
+            print(f"[download] {tag} falling back to ecmwf", flush=True)
+            continue
+        finally:
+            session = getattr(client, "session", None)
+            if session is not None:
+                session.close()
+
+        elapsed = max(time.perf_counter() - started, 0.001)
+        print(f"[download] {tag} source={source} OK "
+              f"{size / 1e6:.1f} MB in {elapsed:.1f}s "
+              f"({size / 1e6 / elapsed:.2f} MB/s)", flush=True)
+        global _RESULT_LOGGED
+        if not _RESULT_LOGGED:
+            _RESULT_LOGGED = True
+            public = {k: type(getattr(result, k, None)).__name__
+                      for k in dir(result) if not k.startswith("_")}
+            print(f"[diag] retrieve() returned {type(result).__name__} "
+                  f"with attributes {public}; size={getattr(result, 'size', None)!r}",
+                  flush=True)
+
+        urls = []
+        for item in getattr(result, "urls", None) or []:
+            url = item[0] if isinstance(item, (tuple, list)) and item else item
+            if not isinstance(url, str):
+                continue
+            # The mirror's Last-Modified may describe replication, not release.
+            if source == "google" and url.startswith(mirror_base):
+                urls.append(primary_base + url[len(mirror_base):].split("?", 1)[0])
+            elif source == "ecmwf" and url.startswith(primary_base):
+                urls.append(url)
+        return size, urls
 
 
 def _last_modified(url: str, notes: list):
