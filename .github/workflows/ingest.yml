@@ -123,6 +123,7 @@ jobs:
 
       - name: Run ingestion
         env:
+          ECMWF_DOWNLOAD_SOURCE: ${{ vars.ECMWF_DOWNLOAD_SOURCE || 'google' }}
           FORCE_REFRESH: ${{ github.event.inputs.force_refresh || 'false' }}
           DIAGNOSE_ONLY: ${{ github.event.inputs.diagnose_dataset }}
           DIAGNOSE_BATCHES: ${{ github.event.inputs.diagnose_batches }}
