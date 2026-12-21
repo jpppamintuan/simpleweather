@@ -491,13 +491,46 @@ AVAILABLE_PERIOD_HOURS = [3, 6]
 THRESHOLD_LEAD_DAYS = 15
 PERCENTILE_MAX_LEAD_HOURS = 144
 
+# Ingestion availability cache: never persist across processes or reuse a failure.
+_LATEST_CACHE = {}
+
+
+def _metadata_latest(resol, **request):
+    key = (resol, tuple(sorted(request.items())))
+    cached = _LATEST_CACHE.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < 300:
+        print(f"[metadata] latest cache hit {resol} {request}", flush=True)
+        return cached[1]
+
+    started = time.perf_counter()
+    client = Client(source="ecmwf", resol=resol, maximum_retries=2, retry_after=5)
+    try:
+        # Client.latest() calls session.head through multiurl's retry wrapper.
+        # Bound each HEAD's connect/read inactivity timeout, not the whole run.
+        original_head = client.session.head
+
+        def bounded_head(url, **kwargs):
+            kwargs.setdefault("timeout", (3, 5))
+            return original_head(url, **kwargs)
+
+        client.session.head = bounded_head
+        latest = client.latest(**request)
+        if latest is not None:
+            _LATEST_CACHE[key] = (time.monotonic(), latest)
+        return latest
+    finally:
+        client.session.close()
+        print(f"[metadata] latest {resol} {request} took "
+              f"{time.perf_counter() - started:.1f}s", flush=True)
+
 
 def check_latest_threshold_run(resol: str = DEFAULT_RESOLUTION):
     """Cheap metadata-only check for the most recent available threshold
     (ep) run at the given resolution -- does NOT download any data (per
     ecmwf-opendata's documented Client.latest() behavior). Raises or
     returns None if that product isn't published at that resolution."""
-    return _make_client(resol).latest(
+    return _metadata_latest(resol,
         stream="enfo", type="ep", param=_param_for(AVAILABLE_THRESHOLDS_MM[0]),
         **_request_extras(resol),
     )
@@ -506,7 +539,7 @@ def check_latest_threshold_run(resol: str = DEFAULT_RESOLUTION):
 def check_latest_pf_run(resol: str = DEFAULT_RESOLUTION):
     """Same, for the raw-member (pf) product that precipitation and
     temperature percentiles are computed from."""
-    return _make_client(resol).latest(
+    return _metadata_latest(resol,
         stream="enfo", type="pf", param="tp", **_request_extras(resol),
     )
 
@@ -874,6 +907,19 @@ def _verify_run_time(ds: xr.Dataset, expected_run_dt):
 _RESULT_LOGGED = False
 
 
+def _transient_batch_error(exc):
+    """Retry only transport failures, not missing files or invalid requests."""
+    from http.client import RemoteDisconnected
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+
+    return isinstance(exc, (requests.exceptions.ConnectionError,
+                            requests.exceptions.Timeout,
+                            requests.exceptions.ChunkedEncodingError,
+                            RemoteDisconnected, ConnectionError, TimeoutError,
+                            ProtocolError, ReadTimeoutError)) and not isinstance(
+                                exc, requests.exceptions.SSLError)
+
+
 def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target: Path):
     """Retrieve one pinned batch, preferring the configured mirror.
 
@@ -892,7 +938,11 @@ def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target
     tag = (f"{target.stem} {resol} {extras['date']} "
            f"{extras['time']:02d}Z steps={chunk}")
 
-    for source in sources:
+    # One extra attempt on the final source, only for transient transport errors.
+    attempts = sources + [sources[-1]]
+    for attempt, source in enumerate(attempts):
+        if attempt == len(attempts) - 1:
+            time.sleep(5)
         started = time.perf_counter()
         target.unlink(missing_ok=True)
         client = None
@@ -908,9 +958,12 @@ def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target
             elapsed = time.perf_counter() - started
             print(f"[download] {tag} source={source} FAILED after {elapsed:.1f}s: "
                   f"{type(exc).__name__}: {exc}", flush=True)
-            if source == sources[-1]:
+            if source != sources[-1]:
+                print(f"[download] {tag} falling back to ecmwf", flush=True)
+                continue
+            if attempt == len(attempts) - 1 or not _transient_batch_error(exc):
                 raise
-            print(f"[download] {tag} falling back to ecmwf", flush=True)
+            print(f"[download] {tag} retrying same batch on {source} in 5s", flush=True)
             continue
         finally:
             session = getattr(client, "session", None)
@@ -931,6 +984,11 @@ def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target
                   flush=True)
 
         urls = []
+        raw_urls = getattr(result, "urls", None) or []
+        if raw_urls:
+            first = raw_urls[0]
+            actual_url = first[0] if isinstance(first, (tuple, list)) and first else first
+            print(f"[download] {tag} actual_url={str(actual_url).split('?', 1)[0]}", flush=True)
         for item in getattr(result, "urls", None) or []:
             url = item[0] if isinstance(item, (tuple, list)) and item else item
             if not isinstance(url, str):
@@ -941,53 +999,82 @@ def _download_batch(resol: str, request: dict, extras: dict, chunk: list, target
             elif source == "ecmwf" and url.startswith(primary_base):
                 urls.append(url)
         return size, urls
+# Exact official file URL -> confirmed Last-Modified. Process-local only.
+_PUBLICATION_CACHE = {}
 
 
 def _last_modified(url: str, notes: list):
-    """Last-Modified of one URL. Tries HEAD, then a 1-byte ranged GET (CDNs
-    sometimes treat the two differently). `notes` collects what each attempt
-    returned, for the diagnostic line."""
+    """Best-effort official metadata; never accept an error page's timestamp."""
     for method in ("HEAD", "GET"):
         try:
             if method == "HEAD":
-                resp = requests.head(url, timeout=10, allow_redirects=True)
+                resp = requests.head(url, timeout=(3, 5), allow_redirects=True)
             else:
-                resp = requests.get(url, headers={"Range": "bytes=0-0"}, timeout=10, stream=True)
-                resp.close()
-            header = resp.headers.get("Last-Modified")
-            notes.append(f"{method} {resp.status_code} last-modified={header!r} headers={sorted(resp.headers)}")
-            if header:
-                return parsedate_to_datetime(header)
-        except Exception as e:
-            notes.append(f"{method} {type(e).__name__}: {e}")
+                resp = requests.get(url, headers={"Range": "bytes=0-0"},
+                                    timeout=(3, 5), stream=True)
+            with resp:
+                status = resp.status_code
+                header = resp.headers.get("Last-Modified")
+                notes.append(f"{method} {status} last-modified={header!r}")
+                if status in (200, 206) and header:
+                    modified = parsedate_to_datetime(header)
+                    if modified.tzinfo is not None:
+                        return modified.astimezone(UTC)
+                # Only use ranged GET if HEAD was unsupported or lacked metadata.
+                if method == "HEAD" and status in (200, 206, 405, 501):
+                    continue
+                return None
+        except (requests.exceptions.RequestException, ValueError, TypeError, OverflowError) as exc:
+            notes.append(f"{method} {type(exc).__name__}: {exc}")
+            # Do not double a timeout with another request to the same URL.
+            return None
     return None
 
 
 def _published_at(urls) -> str | None:
-    """When ECMWF actually published these files: the latest Last-Modified
-    among them. The GRIB messages only carry the forecast BASE time, so the
-    portal's HTTP metadata is the only place a release time exists. Best
-    effort: returns None (the app then falls back to schedule estimates) if
-    there are no URLs or the server sends no Last-Modified -- and prints
-    exactly what it saw for the first URL, so a miss can be diagnosed from
-    the log instead of guessed at."""
-    unique = sorted(set(urls))
+    """Sample official file timestamps, sharing successful results across products."""
+    import re
+
+    def step_key(url):
+        match = re.search(r"-(\d+)h-", url)
+        return (int(match.group(1)) if match else -1, url)
+
+    unique = sorted(set(urls), key=step_key)
     if not unique:
-        print("[diag] published_at: the client returned no URLs", flush=True)
+        print("[metadata] published_at: no official URLs", flush=True)
         return None
-    if len(unique) > 12:  # files are published in step order, so the last is the latest
+    if len(unique) > 12:
+        # Preserve the 12-file sampling limit, now in numerical lead-time order.
         stride = len(unique) // 11
         unique = unique[::stride][:11] + [unique[-1]]
 
-    latest = None
-    for n, url in enumerate(unique):
-        notes: list = []
-        modified = _last_modified(url, notes)
-        if n == 0:
-            print(f"[diag] published_at: first URL {url}\n[diag]   " + "\n[diag]   ".join(notes), flush=True)
-        if modified and (latest is None or modified > latest):
-            latest = modified
-    return latest.astimezone(UTC).isoformat() if latest else None
+    started = time.perf_counter()
+    cached = {url: _PUBLICATION_CACHE[url] for url in unique if url in _PUBLICATION_CACHE}
+    missing = [url for url in unique if url not in cached]
+
+    def probe(url):
+        notes = []
+        return url, _last_modified(url, notes), notes
+
+    results = dict(cached)
+    if missing:
+        # Metadata only; no full file downloads and at most three concurrent probes.
+        with ThreadPoolExecutor(max_workers=min(3, len(missing))) as pool:
+            for url, modified, notes in pool.map(probe, missing):
+                if modified is not None:
+                    _PUBLICATION_CACHE[url] = modified
+                    results[url] = modified
+                else:
+                    print(f"[metadata] published_at unavailable {url}: {'; '.join(notes)}",
+                          flush=True)
+    print(f"[metadata] published_at: {len(cached)} cache hit(s), "
+          f"{len(missing)} probe(s), {len(results)}/{len(unique)} timestamps, "
+          f"{time.perf_counter() - started:.1f}s", flush=True)
+    # Incomplete sample cannot establish the latest sampled release reliably.
+    # The existing app uses its schedule estimate when published_at is absent.
+    if len(results) != len(unique):
+        return None
+    return max(results.values()).astimezone(UTC).isoformat()
 
 
 def _retrieve_cropped(
@@ -1524,7 +1611,7 @@ CLOUD_DAYTIME_HOURS = (8, 11, 14, 17)  # fixed local daylight samples, not a sun
 
 def check_latest_cloud_cover_run(resol: str = DEFAULT_RESOLUTION):
     """Metadata-only availability check for ensemble total cloud cover."""
-    return _make_client(resol).latest(
+    return _metadata_latest(resol,
         stream="enfo", type="pf", param="tcc", **_request_extras(resol),
     )
 
