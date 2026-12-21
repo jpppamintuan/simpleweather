@@ -165,25 +165,50 @@ def _normalize_latest_result(latest):
     return _naive(dt)
 
 
-def _safe_latest(check, resol: str, name: str) -> datetime | None:
+def _safe_latest(check, resol: str, name: str, issues=None) -> datetime | None:
     try:
-        return _normalize_latest_result(check(resol))
+        result = check(resol)
+        latest = _normalize_latest_result(result)
+        if latest is None:
+            raise RuntimeError("No cycle returned by availability check")
+        source = getattr(result, "availability_source", "ecmwf")
+        if source != "ecmwf":
+            message = f"{name}:{resol}: mirror_only"
+            if issues is not None:
+                issues.append(message)
+            print(f"[{name}] {resol} freshness unverified; candidate from {source}: {latest}", flush=True)
+        return latest
     except Exception as exc:
-        print(f"[{name}] {resol} availability check failed or product not published "
-              f"({type(exc).__name__}: {exc})")
+        if issues is not None:
+            issues.append(f"{name}:{resol}: unresolved")
+        print(f"[{name}] {resol} availability UNRESOLVED ({type(exc).__name__}: {exc})", flush=True)
         return None
 
 
-def _candidates(name: str, cfg: dict):
-    """Newest 0.1-degree candidate (if current), then 0.25-degree fallback."""
-    latest_025 = _safe_latest(cfg["check"], "0p25", name)
-    latest_01 = _safe_latest(cfg["check"], "0p1", name) if cfg["try_0p1"] else None
+def _candidates(name: str, cfg: dict, issues=None):
+    """Newest available candidate first, retaining independent check failures."""
+    latest_025 = _safe_latest(cfg["check"], "0p25", name, issues)
+    latest_01 = _safe_latest(cfg["check"], "0p1", name, issues) if cfg["try_0p1"] else None
     candidates = []
     if latest_01 is not None and (latest_025 is None or latest_01 >= latest_025):
         candidates.append((latest_01, "0p1"))
     if latest_025 is not None:
         candidates.append((latest_025, "0p25"))
     return candidates, latest_025
+
+
+def _needs_update(run, resol, stored_run, stored_resol, missing, force_refresh):
+    # A forced refetch may refresh the same cycle/resolution, but must not
+    # overwrite a newer file with an older mirror candidate.
+    if stored_run is None:
+        return True
+    if run < stored_run or (run == stored_run and RESOLUTION_RANK.get(resol, 0) < RESOLUTION_RANK.get(stored_resol, 0)):
+        return False
+    if missing:
+        return True
+    if _is_newer(run, resol, stored_run, stored_resol):
+        return True
+    return force_refresh and run == stored_run and resol == stored_resol
 
 
 def _is_newer(run, resol, stored_run, stored_resol) -> bool:
