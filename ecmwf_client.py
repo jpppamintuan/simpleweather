@@ -495,34 +495,85 @@ PERCENTILE_MAX_LEAD_HOURS = 144
 _LATEST_CACHE = {}
 
 
+_AVAILABILITY_COOLDOWN = {}
+
+
+class _AvailabilityResult:
+    """A discovered cycle plus the authority that supplied it."""
+
+    def __init__(self, latest, source):
+        self.datetime = getattr(latest, "datetime", latest)
+        if not isinstance(self.datetime, datetime):
+            raise ValueError(f"Unexpected latest cycle: {self.datetime!r}")
+        self.availability_source = source
+
+
 def _metadata_latest(resol, **request):
     key = (resol, tuple(sorted(request.items())))
     cached = _LATEST_CACHE.get(key)
     now = time.monotonic()
-    if cached is not None and now - cached[0] < 300:
-        print(f"[metadata] latest cache hit {resol} {request}", flush=True)
-        return cached[1]
+    if cached is not None:
+        age = now - cached[0]
+        result = cached[1]
+        ttl = 300 if result.availability_source == "ecmwf" else 60
+        if age < ttl:
+            print(f"[metadata] latest cache hit {resol} source={result.availability_source} {request}", flush=True)
+            return result
 
-    started = time.perf_counter()
-    client = Client(source="ecmwf", resol=resol, maximum_retries=2, retry_after=5)
-    try:
-        # Client.latest() calls session.head through multiurl's retry wrapper.
-        # Bound each HEAD's connect/read inactivity timeout, not the whole run.
-        original_head = client.session.head
+    errors = []
+    for source in ("ecmwf", "google"):
+        if time.monotonic() < _AVAILABILITY_COOLDOWN.get(source, 0):
+            errors.append(f"{source}: temporarily unavailable (cooldown)")
+            print(f"[metadata] latest {resol} source={source} skipped during cooldown", flush=True)
+            continue
+        started = time.perf_counter()
+        client = None
+        transient_failure = False
+        try:
+            client = Client(source=source, resol=resol, maximum_retries=2,
+                            retry_after=5, use_server_retry_after=False)
+            original_head = client.session.head
 
-        def bounded_head(url, **kwargs):
-            kwargs.setdefault("timeout", (3, 5))
-            return original_head(url, **kwargs)
+            def bounded_head(url, **kwargs):
+                nonlocal transient_failure
+                kwargs["timeout"] = (5, 15)
+                try:
+                    response = original_head(url, **kwargs)
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    transient_failure = True
+                    raise
+                if response.status_code == 429 or response.status_code >= 500:
+                    transient_failure = True
+                # Missing candidate files are normal during cycle discovery.
+                # Other HTTP errors must not masquerade as unpublished data.
+                if response.status_code not in (200, 404, 410):
+                    response.raise_for_status()
+                    raise RuntimeError(f"Unexpected HEAD status {response.status_code}")
+                return response
 
-        client.session.head = bounded_head
-        latest = client.latest(**request)
-        if latest is not None:
-            _LATEST_CACHE[key] = (time.monotonic(), latest)
-        return latest
-    finally:
-        client.session.close()
-        print(f"[metadata] latest {resol} {request} took "
-              f"{time.perf_counter() - started:.1f}s", flush=True)
+            client.session.head = bounded_head
+            latest = client.latest(**request)
+            result = _AvailabilityResult(latest, source)
+            _AVAILABILITY_COOLDOWN.pop(source, None)
+            _LATEST_CACHE[key] = (time.monotonic(), result)
+            status = "authoritative" if source == "ecmwf" else "DEGRADED (primary unavailable; mirror may lag)"
+            print(f"[metadata] latest {resol} source={source} OK {result.datetime} {status}", flush=True)
+            return result
+        except Exception as exc:
+            if transient_failure or isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+                _AVAILABILITY_COOLDOWN[source] = time.monotonic() + 120
+            errors.append(f"{source}: {type(exc).__name__}: {exc}")
+            print(f"[metadata] latest {resol} source={source} FAILED: {type(exc).__name__}: {exc}", flush=True)
+            if source == "ecmwf":
+                print(f"[metadata] latest {resol} falling back to google", flush=True)
+        finally:
+            if client is not None:
+                try:
+                    client.session.close()
+                except Exception as exc:
+                    print(f"[metadata] session close warning: {exc}", flush=True)
+            print(f"[metadata] latest {resol} source={source} {request} took {time.perf_counter() - started:.1f}s", flush=True)
+    raise RuntimeError("Availability unresolved: " + " | ".join(errors))
 
 
 def check_latest_threshold_run(resol: str = DEFAULT_RESOLUTION):
