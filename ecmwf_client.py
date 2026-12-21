@@ -1077,6 +1077,91 @@ def _published_at(urls) -> str | None:
     return max(results.values()).astimezone(UTC).isoformat()
 
 
+def _iter_download_groups(*, resol, request, extras, chunks, tmpdir, workers,
+                          label, progress_callback, progress_span):
+    """Yield ordered, fully downloaded groups; optionally prefetch one group.
+
+    Only downloads run in the executor. The caller owns decoding and must
+    close this iterator before its temporary directory is removed.
+    """
+    enabled = os.environ.get("ECMWF_PREFETCH", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    indexed = list(enumerate(chunks))
+    lo, hi = progress_span
+    print(f"[pipeline] {label} {resol} prefetch={'on' if enabled else 'off'} "
+          f"workers={workers} groups={(len(chunks) + workers - 1) // workers}",
+          flush=True)
+
+    def describe(start):
+        group = indexed[start:start + workers]
+        targets = {i: Path(tmpdir) / f"{label}_{i}.grib2" for i, _ in group}
+        return group, targets
+
+    def notify(start, group):
+        _notify(progress_callback, lo + (hi - lo) * start / len(chunks),
+                f"Fetching {label} at {resol}, batches {group[0][0] + 1}-"
+                f"{group[-1][0] + 1} of {len(chunks)}...")
+
+    def download(item, targets):
+        i, chunk = item
+        return _download_batch(resol, request, extras, chunk, targets[i])
+
+    if not enabled:
+        # Preserve the original synchronous group barrier as a rollback path.
+        for start in range(0, len(chunks), workers):
+            group, targets = describe(start)
+            notify(start, group)
+            if len(group) == 1:
+                downloads = [download(group[0], targets)]
+            else:
+                with ThreadPoolExecutor(max_workers=len(group)) as pool:
+                    downloads = list(pool.map(lambda item: download(item, targets), group))
+            yield group, targets, downloads
+        return
+
+    if not indexed:
+        return
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = []
+
+        def schedule(start):
+            group, targets = describe(start)
+            pending.clear()
+            submitted = time.perf_counter()
+            for item in group:
+                pending.append(pool.submit(download, item, targets))
+            print(f"[pipeline] {label} batches {group[0][0] + 1}-"
+                  f"{group[-1][0] + 1} queued", flush=True)
+            return group, targets, tuple(pending), submitted
+
+        try:
+            group, targets, futures, submitted = schedule(0)
+            for start in range(0, len(chunks), workers):
+                notify(start, group)
+                waiting = time.perf_counter()
+                # Read results in forecast order, not completion order.
+                downloads = [future.result() for future in futures]
+                now = time.perf_counter()
+                print(f"[pipeline] {label} batches {group[0][0] + 1}-"
+                      f"{group[-1][0] + 1} ready; consumer_wait={now - waiting:.2f}s; "
+                      f"submit_to_consume={now - submitted:.2f}s", flush=True)
+                current = (group, targets, downloads)
+                pending.clear()  # current group's futures are all finished
+                next_start = start + workers
+                if next_start < len(chunks):
+                    # At most one additional group is submitted before yielding
+                    # to the main thread, which decodes the current group serially.
+                    group, targets, futures, submitted = schedule(next_start)
+                yield current
+        finally:
+            # On a download/decoder error, cancel not-yet-started work. The
+            # executor waits for in-flight calls before tempdir cleanup.
+            for future in pending:
+                future.cancel()
+
+
 def _retrieve_cropped(
     *, resol: str, run_dt, request: dict, steps: list, bbox: dict, tmpdir: str,
     progress_callback: ProgressFn = None, progress_span=(0.1, 0.8), label: str = "data",
@@ -1085,66 +1170,55 @@ def _retrieve_cropped(
     """Downloads `steps` for `request` at `resol` in batches (see
     STEPS_PER_CHUNK), cropping each batch to `bbox` and deleting its GRIB
     file once decoded, then stitches the batches together along `step`.
-    Up to DOWNLOAD_WORKERS batches download concurrently; decoding is
-    serial. At 0.25 deg that's one batch, i.e. the same single request as
-    before."""
+    Downloads use the existing worker limit, with optional one-group
+    prefetch. Decoding remains serial and in forecast order."""
     extras = {**_request_extras(resol), **_run_kwargs(run_dt)}
     per_chunk = steps_per_chunk or STEPS_PER_CHUNK.get(resol) or len(steps)
     chunks = [steps[i:i + per_chunk] for i in range(0, len(steps), per_chunk)]
     if DEBUG_MAX_BATCHES:
         chunks = chunks[:DEBUG_MAX_BATCHES]
     workers = max(1, DOWNLOAD_WORKERS.get(resol, 1))
-    lo, hi = progress_span
-
     pieces = []
     total_bytes = 0
     all_urls: list[str] = []
-    for g in range(0, len(chunks), workers):
-        group = list(enumerate(chunks))[g:g + workers]
-        _notify(progress_callback, lo + (hi - lo) * g / len(chunks),
-                f"Fetching {label} at {resol}, batches {group[0][0] + 1}-{group[-1][0] + 1} of {len(chunks)}...")
-        targets = {i: Path(tmpdir) / f"{label}_{i}.grib2" for i, _ in group}
+    from contextlib import closing
 
-        if len(group) == 1:
-            i, chunk = group[0]
-            downloads = [_download_batch(resol, request, extras, chunk, targets[i])]
-        else:
-            with ThreadPoolExecutor(max_workers=len(group)) as pool:
-                downloads = list(pool.map(
-                    lambda ic: _download_batch(resol, request, extras, ic[1], targets[ic[0]]), group))
-        total_bytes += sum(size for size, _ in downloads)
-        for _, urls in downloads:
-            all_urls.extend(urls)
-        on_disk_mb = sum(targets[i].stat().st_size for i, _ in group) / 1e6
-        _diag(f"{label} batches {group[0][0] + 1}-{group[-1][0] + 1}/{len(chunks)} downloaded "
-              f"({on_disk_mb:.0f} MB on disk)")
-
-        for i, _ in group:  # decode serially, in order
-            avail = _ram_available_mb()
-            if avail is not None and avail < MIN_RAM_BEFORE_DECODE_MB:
-                raise MemoryError(
-                    f"Only {avail:.0f} MB RAM free before decoding {label} batch {i + 1}/{len(chunks)} "
-                    f"(need ~{MIN_RAM_BEFORE_DECODE_MB} MB); stopping instead of letting the runner be starved")
-            _diag(f"{label} batch {i + 1}/{len(chunks)}: decoding {targets[i].stat().st_size / 1e6:.0f} MB")
-            t0 = time.time()
-            ds = xr.open_dataset(str(targets[i]), engine="cfgrib", backend_kwargs={"indexpath": ""})
-            _diag(f"{label} batch {i + 1}/{len(chunks)}: index built in {time.time() - t0:.0f}s, cropping/loading")
-            try:
-                # .copy(deep=True) is the memory fix: .load() leaves the cropped result as a
-                # VIEW into the full global array cfgrib allocated, which would keep all of
-                # it (7.8 GB per 0.1 deg batch) alive for as long as the piece is held.
-                piece = _crop_to_bbox(ds, bbox).load().copy(deep=True)
-            finally:
-                ds.close()
-            targets[i].unlink(missing_ok=True)
-            gc.collect()
-            _diag(f"{label} batch {i + 1}/{len(chunks)}: decoded in {time.time() - t0:.0f}s -> {dict(piece.sizes)}")
-
-            piece = piece.drop_vars("valid_time", errors="ignore")
-            if "step" not in piece.dims:  # cfgrib squeezes a 1-step batch to a scalar coordinate
-                piece = piece.expand_dims("step")
-            pieces.append(piece)
-
+    with closing(_iter_download_groups(
+        resol=resol, request=request, extras=extras, chunks=chunks,
+        tmpdir=tmpdir, workers=workers, label=label,
+        progress_callback=progress_callback, progress_span=progress_span,
+    )) as groups:
+        for group, targets, downloads in groups:
+            total_bytes += sum(size for size, _ in downloads)
+            for _, urls in downloads:
+                all_urls.extend(urls)
+            on_disk_mb = sum(targets[i].stat().st_size for i, _ in group) / 1e6
+            _diag(f"{label} batches {group[0][0] + 1}-{group[-1][0] + 1}/{len(chunks)} downloaded "
+                  f"({on_disk_mb:.0f} MB on disk)")
+            for i, _ in group:  # decode serially, in order
+                avail = _ram_available_mb()
+                if avail is not None and avail < MIN_RAM_BEFORE_DECODE_MB:
+                    raise MemoryError(
+                        f"Only {avail:.0f} MB RAM free before decoding {label} batch {i + 1}/{len(chunks)} "
+                        f"(need ~{MIN_RAM_BEFORE_DECODE_MB} MB); stopping instead of letting the runner be starved")
+                _diag(f"{label} batch {i + 1}/{len(chunks)}: decoding {targets[i].stat().st_size / 1e6:.0f} MB")
+                t0 = time.time()
+                ds = xr.open_dataset(str(targets[i]), engine="cfgrib", backend_kwargs={"indexpath": ""})
+                _diag(f"{label} batch {i + 1}/{len(chunks)}: index built in {time.time() - t0:.0f}s, cropping/loading")
+                try:
+                    # .copy(deep=True) is the memory fix: .load() leaves the cropped result as a
+                    # VIEW into the full global array cfgrib allocated, which would keep all of
+                    # it (7.8 GB per 0.1 deg batch) alive for as long as the piece is held.
+                    piece = _crop_to_bbox(ds, bbox).load().copy(deep=True)
+                finally:
+                    ds.close()
+                targets[i].unlink(missing_ok=True)
+                gc.collect()
+                _diag(f"{label} batch {i + 1}/{len(chunks)}: decoded in {time.time() - t0:.0f}s -> {dict(piece.sizes)}")
+                piece = piece.drop_vars("valid_time", errors="ignore")
+                if "step" not in piece.dims:  # cfgrib squeezes a 1-step batch to a scalar coordinate
+                    piece = piece.expand_dims("step")
+                pieces.append(piece)
     published = _published_at(all_urls)
     print(f"[{label}] downloaded {total_bytes / 1e9:.2f} GB at {resol} in {len(chunks)} batch(es); "
           f"ECMWF published: {published or 'unknown (no URLs / Last-Modified)'}", flush=True)
