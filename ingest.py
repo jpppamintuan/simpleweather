@@ -264,7 +264,14 @@ def _diagnose() -> int:
             print(f"[diagnose] unknown dataset {name!r}; choose from {list(DATASETS)}")
             rc = 1
             continue
-        candidates, _ = _candidates(name, cfg)
+        issues = []
+        candidates, _ = _candidates(name, cfg, issues)
+        if issues:
+            print(
+                f"[diagnose:{name}] freshness UNVERIFIED: {issues}",
+                flush=True
+            )
+            rc = 1
         if not candidates:
             print(f"[diagnose:{name}] no available run found")
             rc = 1
@@ -306,8 +313,7 @@ def _run() -> int:
     shutil.rmtree(OUTPUT_DIR / "aifs-ens", ignore_errors=True)
     force_refresh = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
     if force_refresh:
-        print("FORCE_REFRESH is set -- refetching all datasets regardless of stored state.")
-
+        print("FORCE_REFRESH is set -- refetching current or newer candidates only.")
     existing = _load_existing_manifest()
     active_names = set(DATASETS) | {f"taiwan_{name}" for name in DATASETS}
     # Preserve TW metadata after switching the feature off for easy reactivation.
@@ -317,7 +323,7 @@ def _run() -> int:
     failures: list[str] = []
     upgrade_failures: list[str] = []
     taiwan_failures: list[str] = []
-
+    availability_issues: list[str] = []
     def write_manifest():
         MANIFEST_PATH.write_text(json.dumps({
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -327,8 +333,8 @@ def _run() -> int:
             "failures": failures,
             "upgrade_failures": upgrade_failures,
             "taiwan_failures": taiwan_failures,
+            "availability_issues": availability_issues,
         }, indent=2))
-
     for name, cfg in DATASETS.items():
         ph_old = _parse_run_time(run_times.get(name))
         ph_old_res = resolutions.get(name, DEFAULT_RESOLUTION)
@@ -338,22 +344,29 @@ def _run() -> int:
         tw_path = OUTPUT_DIR / "taiwan" / f"{name}_latest.nc"
         ph_missing = not cfg["path"].is_file()
         tw_missing = not tw_path.is_file()
-
-        candidates, latest_025 = _candidates(name, cfg)
+        issue_start = len(availability_issues)
+        candidates, latest_025 = _candidates(name, cfg, availability_issues)
+        check_uncertain = len(availability_issues) > issue_start
         pending = []
         for run_dt, resol in candidates:
-            need_ph = force_refresh or ph_missing or _is_newer(run_dt, resol, ph_old, ph_old_res)
-            need_tw = taiwan_enabled() and (
-                force_refresh or tw_missing or _is_newer(run_dt, resol, tw_old, tw_old_res)
+            need_ph = _needs_update(run_dt, resol, ph_old, ph_old_res, ph_missing, force_refresh)
+            need_tw = taiwan_enabled() and _needs_update(
+                run_dt, resol, tw_old, tw_old_res, tw_missing, force_refresh
             )
             if need_ph or need_tw:
                 pending.append((run_dt, resol, need_ph, need_tw))
-
         if not pending:
-            print(f"[{name}] Nothing new for Philippines/Taiwan; skipping.")
+            if ph_missing:
+                failures.append(name)
+                print(f"[{name}] Required file missing; no safe candidate to restore it.", flush=True)
+            if taiwan_enabled() and tw_missing:
+                taiwan_failures.append(tw_name)
+            if check_uncertain:
+                print(f"[{name}] Freshness UNVERIFIED; no newer candidate found; retaining existing files.", flush=True)
+            elif not ph_missing:
+                print(f"[{name}] Nothing new for Philippines/Taiwan; skipping.", flush=True)
             write_manifest()
             continue
-
         ph_succeeded = False
         fetch_succeeded = False
         for run_dt, resol, need_ph, need_tw in pending:
@@ -383,18 +396,16 @@ def _run() -> int:
             except Exception:
                 print(f"[{name}] FAILED at {resol}:", file=sys.stderr)
                 traceback.print_exc()
-
         if any(ph for _, _, ph, _ in pending) and not ph_succeeded:
             current = ph_old is not None and latest_025 is not None and ph_old >= latest_025
             (upgrade_failures if current else failures).append(name)
         if not fetch_succeeded and taiwan_enabled() and any(tw for _, _, _, tw in pending):
             taiwan_failures.append(tw_name)
         write_manifest()
-
     write_manifest()
-    if failures or upgrade_failures:
-        print(f"Ingestion finished with failures: {failures}, upgrade failures: {upgrade_failures}",
-              file=sys.stderr)
+    if failures or upgrade_failures or availability_issues:
+        print(f"Ingestion finished with failures: {failures}, upgrade failures: {upgrade_failures}, "
+              f"availability issues: {availability_issues}", file=sys.stderr)
         return 1
     if taiwan_failures:
         print(f"Ingestion finished; optional Taiwan updates failed: {taiwan_failures}",
