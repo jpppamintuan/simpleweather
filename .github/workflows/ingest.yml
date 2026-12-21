@@ -45,6 +45,14 @@ on:
         description: "Diagnose mode: number of batches to fetch (member batches: 2 steps at 0.1 degree, 6 at 0.25 degree)"
         type: string
         default: "1"
+      diagnose_prefetch:
+        description: "Override prefetching for diagnostic runs only"
+        type: choice
+        default: inherit
+        options:
+          - inherit
+          - enabled
+          - disabled
 
 permissions:
   contents: write  # needed to push to the `data` branch below
