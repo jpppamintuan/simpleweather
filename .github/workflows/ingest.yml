@@ -128,14 +128,15 @@ jobs:
           nproc; free -m; df -h /
           gh run list --workflow ingest.yml --limit 8 --json databaseId,status,conclusion,event,createdAt \
             --template '{{range .}}{{.databaseId}} {{.status}} {{.conclusion}} {{.event}} {{.createdAt}}{{"\n"}}{{end}}'
-
+      
       - name: Run ingestion
         env:
           ECMWF_DOWNLOAD_SOURCE: ${{ vars.ECMWF_DOWNLOAD_SOURCE || 'google' }}
+          ECMWF_PREFETCH: ${{ (github.event.inputs.diagnose_dataset != '' && github.event.inputs.diagnose_prefetch == 'enabled') && '1' || (github.event.inputs.diagnose_dataset != '' && github.event.inputs.diagnose_prefetch == 'disabled') && '0' || vars.ECMWF_PREFETCH || '0' }}
           FORCE_REFRESH: ${{ github.event.inputs.force_refresh || 'false' }}
           DIAGNOSE_ONLY: ${{ github.event.inputs.diagnose_dataset }}
           DIAGNOSE_BATCHES: ${{ github.event.inputs.diagnose_batches }}
-          TQDM_DISABLE: "1"  # NOTE: the download bars still appear (multiurl ignores this); grep the log for "[diag" / "[percentile" etc.
+          TQDM_DISABLE: "1"
           PYTHONUNBUFFERED: "1"
         run: python ingest.py
 
