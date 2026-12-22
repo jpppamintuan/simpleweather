@@ -76,7 +76,7 @@ STEPS_PER_CHUNK = {"0p25": None, "0p1": 6}
 # at 0.1 deg several are downloaded at once. Only the DOWNLOAD runs in
 # threads -- cfgrib/eccodes decoding stays on the main thread. Keep this
 # modest: the portal caps simultaneous connections for everyone.
-DOWNLOAD_WORKERS = {"0p25": 1, "0p1": 4}
+DOWNLOAD_WORKERS = {"0p25": 2, "0p1": 6}
 
 # Steps per batch for the 50-member (pf) fetches. This is a MEMORY limit, not
 # a download one: cfgrib allocates the full, uncropped global array for every
